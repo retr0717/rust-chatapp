@@ -5,12 +5,20 @@
     use std::io::{Read, Write};
 
     const SERVER: Token = Token(0);// Token for the server socket, clients will start from Token(1) and increment for each new client.
+    const LOBBY_ROOM_ID: u64 = 1;
+
+    struct Room {
+        id: u64,
+        name: String,
+        members: HashSet<Token>,
+    }
 
     struct Client{
+        id: u64,
         socket : TcpStream,
         buffer: Vec<u8>,
         username: String,
-        room: String,
+        room_id: u64,
     }
 
     fn main() -> std::io::Result<()> {
@@ -23,8 +31,18 @@
         poll.registry().register(&mut server, SERVER, Interest::READABLE)?;// Register the server socket with the poll instance to monitor for readability (incoming connections).
 
         let mut unique_token = 1;// Initialize a unique token counter for clients, starting from 1 since 0 is reserved for the server.
+        let mut unique_client_id: u64 = 1;
+        let mut unique_room_id: u64 = LOBBY_ROOM_ID + 1;
         let mut clients: HashMap<Token, Client> = HashMap::new();// Create a HashMap to store client connections, mapping from Token to Client.
-        let mut rooms: HashMap<String, HashSet<Token>> = HashMap::new();// Create a HashMap to manage chat rooms, mapping from room name to a set of client tokens.
+        let mut rooms: HashMap<u64, Room> = HashMap::new();// Create a HashMap to manage chat rooms, mapping from room id to room state.
+        rooms.insert(
+            LOBBY_ROOM_ID,
+            Room {
+                id: LOBBY_ROOM_ID,
+                name: "lobby".to_string(),
+                members: HashSet::new(),
+            },
+        );
 
         println!("Chat server running on 127.0.0.1:8080");
 
@@ -40,6 +58,8 @@
                                 Ok((mut stream, addr)) => {// If a connection is accepted successfully, we get a TcpStream and the client's address.
                                     let token = Token(unique_token);// Create a new token for the client using the unique token counter.
                                     unique_token += 1;// Increment the unique token counter for the next client.
+                                    let client_id = unique_client_id;
+                                    unique_client_id += 1;
 
                                     stream.set_nodelay(true)?;// Send small chat messages immediately.
 
@@ -49,8 +69,24 @@
                                         Interest::READABLE,
                                     )?;// Register the new client stream with the poll instance to monitor for readability (incoming messages).
 
-                                    clients.insert(token, Client { socket: stream, buffer: Vec::new(), username: "anonymous".into(), room: "lobby".into() });// Add the new client stream to the clients HashMap, associating it with its token.
-                                    rooms.entry("lobby".to_string()).or_insert_with(HashSet::new).insert(token);// Add the client token to the "lobby" room in the rooms HashMap.
+                                    clients.insert(token, Client { id: client_id, socket: stream, buffer: Vec::new(), username: "anonymous".into(), room_id: LOBBY_ROOM_ID });// Add the new client stream to the clients HashMap, associating it with its token.
+                                    if let Some(lobby) = rooms.get_mut(&LOBBY_ROOM_ID) {
+                                        lobby.members.insert(token);
+                                    }
+
+                                    let welcome = format!(
+                                        "[system] Welcome! Your default name is anonymous.\r\n[system] Set your name with: /name <username>\r\n[system] Your user id is {}\r\n[system] You are in lobby. Use /rooms to list rooms and /join <room_id> to enter one.\r\n",
+                                        client_id
+                                    );
+                                    send_to_client(token, &welcome, &mut clients);
+
+                                    let mut room_entries: Vec<String> = rooms
+                                        .values()
+                                        .map(|r| format!("{}:{} ({} users)", r.id, r.name, r.members.len()))
+                                        .collect();
+                                    room_entries.sort();
+                                    let rooms_info = format!("[system] rooms => {}\r\n", room_entries.join(", "));
+                                    send_to_client(token, &rooms_info, &mut clients);
                                 
                                     println!("Client connected: {}", addr);
                                 }
@@ -106,14 +142,14 @@
                         }
 
                         for message in pending_messages {
-                            handle_message(token, message, &mut clients, &mut rooms);// Handle the message from the client, which may involve broadcasting it to other clients in the same room.
+                            handle_message(token, message, &mut clients, &mut rooms, &mut unique_room_id);// Handle the message from the client, which may involve broadcasting it to other clients in the same room.
                         }
 
                          if disconnected {// If the client has disconnected, we remove it from the clients HashMap and print a message.
                             if let Some(client) = clients.remove(&token) {
                                 println!("Client disconnected: {}", client.socket.peer_addr().unwrap());
-                                if let Some(room_clients) = rooms.get_mut(&client.room) {
-                                    room_clients.remove(&token);// Remove the client token from the room it was in.
+                                if let Some(room) = rooms.get_mut(&client.room_id) {
+                                    room.members.remove(&token);// Remove the client token from the room it was in.
                                 }
                                 println!("Client {} disconnected", client.username);
                             }
@@ -124,10 +160,10 @@
     }
 }
 
-fn broadcast_room(room: &str, text: &str, clients: &mut HashMap<Token, Client>, rooms: &HashMap<String, HashSet<Token>>) {
+fn broadcast_room(room_id: u64, text: &str, clients: &mut HashMap<Token, Client>, rooms: &HashMap<u64, Room>) {
     let recipients: Vec<Token> = rooms
-        .get(room)
-        .map(|users| users.iter().copied().collect())
+        .get(&room_id)
+        .map(|room| room.members.iter().copied().collect())
         .unwrap_or_default();
 
     for token in recipients {
@@ -143,26 +179,101 @@ fn send_to_client(token: Token, text: &str, clients: &mut HashMap<Token, Client>
     }
 }
 
-fn handle_message(sender: Token, msg: String, clients: &mut HashMap<Token, Client>, rooms: &mut HashMap<String, HashSet<Token>>) {
+fn handle_message(
+    sender: Token,
+    msg: String,
+    clients: &mut HashMap<Token, Client>,
+    rooms: &mut HashMap<u64, Room>,
+    next_room_id: &mut u64,
+) {
     if msg.starts_with("/") {
-        handle_command(sender, &msg, clients, rooms);
+        handle_command(sender, &msg, clients, rooms, next_room_id);
         return;
     }
 
-    let (username, room) = {// Get the username and room of the sender client.
+    let (username, sender_id, room_id) = {// Get the username and room of the sender client.
         let c = &clients[&sender];
-        (c.username.clone(), c.room.clone())
+        (c.username.clone(), c.id, c.room_id)
     };
 
-    let full_msg = format!("{}: {}\r\n", username, msg); // Format the message to include the sender's username.
-    broadcast_room(&room, &full_msg, clients, rooms);
+    if room_id == LOBBY_ROOM_ID {
+        send_to_client(
+            sender,
+            "[system] Lobby is waiting area only. Use /rooms then /join <room_id> to chat.\r\n",
+            clients,
+        );
+        return;
+    }
+
+    let full_msg = format!("{}#{}: {}\r\n", username, sender_id, msg); // Format the message to include the sender identity.
+    broadcast_room(room_id, &full_msg, clients, rooms);
 }
 
-fn handle_command(sender: Token, cmd: &str, clients: &mut HashMap<Token, Client>, rooms: &mut HashMap<String, HashSet<Token>>) {
+fn handle_command(
+    sender: Token,
+    cmd: &str,
+    clients: &mut HashMap<Token, Client>,
+    rooms: &mut HashMap<u64, Room>,
+    next_room_id: &mut u64,
+) {
 
     let parts: Vec<&str> = cmd.split_whitespace().collect();// Split the command into parts based on whitespace.
 
     match parts[0] {
+        "/who" => {
+            let mut entries: Vec<String> = clients
+                .values()
+                .map(|c| format!("{}:{}", c.id, c.username))
+                .collect();
+            entries.sort();
+            let response = if entries.is_empty() {
+                "[system] No connected users.\r\n".to_string()
+            } else {
+                format!("[system] users => {}\r\n", entries.join(", "))
+            };
+            send_to_client(sender, &response, clients);
+        }
+
+        "/rooms" => {
+            let mut entries: Vec<String> = rooms
+                .values()
+                .map(|r| format!("{}:{} ({} users)", r.id, r.name, r.members.len()))
+                .collect();
+            entries.sort();
+            let response = if entries.is_empty() {
+                "[system] No rooms available.\r\n".to_string()
+            } else {
+                format!("[system] rooms => {}\r\n", entries.join(", "))
+            };
+            send_to_client(sender, &response, clients);
+        }
+
+        "/mkroom" => {
+            if parts.len() < 2 {
+                send_to_client(sender, "[system] Usage: /mkroom <room_name>\r\n", clients);
+                return;
+            }
+
+            let room_name = cmd.splitn(2, ' ').nth(1).map(str::trim).unwrap_or("");
+            if room_name.is_empty() {
+                send_to_client(sender, "[system] Usage: /mkroom <room_name>\r\n", clients);
+                return;
+            }
+
+            let new_id = *next_room_id;
+            *next_room_id += 1;
+            rooms.insert(
+                new_id,
+                Room {
+                    id: new_id,
+                    name: room_name.to_string(),
+                    members: HashSet::new(),
+                },
+            );
+            let response = format!("[system] Room created: {}:{}\r\n", new_id, room_name);
+            send_to_client(sender, &response, clients);
+        }
+
         "/name" => {
             if let Some(name) = parts.get(1){
                 if let Some(client) = clients.get_mut(&sender) {
@@ -175,39 +286,115 @@ fn handle_command(sender: Token, cmd: &str, clients: &mut HashMap<Token, Client>
         }
 
         "/join" => {
-            if let Some(new_room) = parts.get(1){
-                let new_room = new_room.to_string();
+            if let Some(target_room_id_str) = parts.get(1){
+                let target_room_id: u64 = match target_room_id_str.parse() {
+                    Ok(id) => id,
+                    Err(_) => {
+                        send_to_client(sender, "[system] Usage: /join <room_id>\r\n", clients);
+                        return;
+                    }
+                };
 
-                let (username, old_room) = if let Some(client) = clients.get_mut(&sender) {
-                    let old_room = client.room.clone();
+                if !rooms.contains_key(&target_room_id) {
+                    send_to_client(sender, "[system] Room id not found. Use /rooms to list.\r\n", clients);
+                    return;
+                }
+
+                let (username, user_id, old_room_id) = if let Some(client) = clients.get_mut(&sender) {
+                    let old_room_id = client.room_id;
                     let username = client.username.clone();
-                    client.room = new_room.clone();// Update the client's room.
-                    (username, old_room)
+                    let user_id = client.id;
+                    client.room_id = target_room_id;// Update the client's room by id.
+                    (username, user_id, old_room_id)
                 } else {
                     return;
                 };
 
-                if old_room != new_room {
-                    if let Some(old_room_clients) = rooms.get_mut(&old_room) {
-                        old_room_clients.remove(&sender);// Remove the client token from the old room in the rooms HashMap.
+                if old_room_id != target_room_id {
+                    if let Some(old_room) = rooms.get_mut(&old_room_id) {
+                        old_room.members.remove(&sender);// Remove the client token from the old room.
                     }
-                    rooms.entry(new_room.clone()).or_insert_with(HashSet::new).insert(sender);// Add the client token to the new room in the rooms HashMap.
+                    if let Some(new_room) = rooms.get_mut(&target_room_id) {
+                        new_room.members.insert(sender);// Add the client token to the new room.
+                    }
 
-                    let left_msg = format!("[system] {} left {}\r\n", username, old_room);
-                    let joined_msg = format!("[system] {} joined {}\r\n", username, new_room);
-                    broadcast_room(&old_room, &left_msg, clients, rooms);
-                    broadcast_room(&new_room, &joined_msg, clients, rooms);
+                    let old_room_name = rooms
+                        .get(&old_room_id)
+                        .map(|r| r.name.clone())
+                        .unwrap_or_else(|| "unknown".to_string());
+                    let new_room_name = rooms
+                        .get(&target_room_id)
+                        .map(|r| r.name.clone())
+                        .unwrap_or_else(|| "unknown".to_string());
+
+                    let left_msg = format!("[system] {}#{} left {}:{}\r\n", username, user_id, old_room_id, old_room_name);
+                    let joined_msg = format!("[system] {}#{} joined {}:{}\r\n", username, user_id, target_room_id, new_room_name);
+                    broadcast_room(old_room_id, &left_msg, clients, rooms);
+                    broadcast_room(target_room_id, &joined_msg, clients, rooms);
                 } else {
                     send_to_client(sender, "[system] You are already in that room.\r\n", clients);
                 }
             } else {
-                send_to_client(sender, "[system] Usage: /join <room_name>\r\n", clients);
+                send_to_client(sender, "[system] Usage: /join <room_id>\r\n", clients);
+            }
+        }
+
+        "/msg" => {
+            let mut fields = cmd.splitn(3, ' ');
+            let _ = fields.next();
+            let target_user_id = fields.next().map(str::trim).filter(|s| !s.is_empty());
+            let body = fields.next().map(str::trim).filter(|s| !s.is_empty());
+
+            if target_user_id.is_none() || body.is_none() {
+                send_to_client(sender, "[system] Usage: /msg <user_id> <message>\r\n", clients);
+                return;
+            }
+
+            let target_user_id: u64 = match target_user_id.unwrap().parse() {
+                Ok(id) => id,
+                Err(_) => {
+                    send_to_client(sender, "[system] Usage: /msg <user_id> <message>\r\n", clients);
+                    return;
+                }
+            };
+
+            let body = body.unwrap();
+            let (sender_name, sender_id) = clients
+                .get(&sender)
+                .map(|c| (c.username.clone(), c.id))
+                .unwrap_or_else(|| ("unknown".to_string(), 0));
+
+            let target = clients
+                .iter()
+                .filter_map(|(token, client)| {
+                    if client.id == target_user_id {
+                        Some(*token)
+                    } else {
+                        None
+                    }
+                })
+                .next();
+
+            let Some(target) = target else {
+                send_to_client(sender, "[system] User id not found. Use /who to list.\r\n", clients);
+                return;
+            };
+
+            let incoming = format!("[pm] {}#{}: {}\r\n", sender_name, sender_id, body);
+            send_to_client(target, &incoming, clients);
+
+            if target != sender {
+                let outgoing = format!("[pm to {}] {}\r\n", target_user_id, body);
+                send_to_client(sender, &outgoing, clients);
             }
         }
 
         "/quit" => {
-            if let Some(client) = clients.get_mut(&sender) {
+            if let Some(client) = clients.get(&sender) {
                 println!("Client {} requested to quit", client.username);
+                if let Some(room) = rooms.get_mut(&client.room_id) {
+                    room.members.remove(&sender);
+                }
             }
             clients.remove(&sender);// Remove the client from the clients HashMap, effectively disconnecting them.
         }
